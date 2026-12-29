@@ -36,10 +36,16 @@ class Mapper0 {
     this.bgTileOverride = false;
 
     // The PPU dot (257-339) on which clockIrqCounter() is called each
-    // rendered line.
-    // MMC3-style counters are clocked by PPU A12 rising when the sprite
-    // patterns are fetched, around dot 260.
+    // rendered line, for mappers that count scanlines at a fixed point in
+    // the line. Only MMC5 does (it sets its own dot); mappers without a
+    // counter ignore the call, and mappers that set watchesA12 don't use it.
     this.irqClockDot = 260;
+
+    // Set to true by mappers whose counter is wired to A12, bit 12 of the
+    // PPU's address bus (MMC3). The PPU then calls clockIrqCounter() on
+    // filtered A12 rises instead of at irqClockDot. See "PPU A12" in
+    // ppu/index.js.
+    this.watchesA12 = false;
   }
 
   write(address, value) {
@@ -557,10 +563,11 @@ class Mapper0 {
     return this.nes.rom.vromCount === 0;
   }
 
-  // Called by the PPU once per rendered scanline (when rendering is
-  // enabled), at dot `irqClockDot` (see the constructor).
+  // Called by the PPU to clock the mapper's IRQ counter: once per rendered
+  // scanline at dot `irqClockDot` (MMC5), or on each filtered rise of PPU
+  // A12 if `watchesA12` is set (MMC3). See the constructor.
   clockIrqCounter() {
-    // Does nothing. This is used by the MMC3 mapper.
+    // Does nothing. Mappers with an IRQ counter override this.
   }
 
   // True if this mapper has a scanline counter (overrides

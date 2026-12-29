@@ -5,6 +5,13 @@ import Mapper0 from "./mapper0.js";
 // Fine-grained bank switching: two 8 KB switchable PRG-ROM banks, two 2 KB + four
 // 1 KB CHR banks. Provides a scanline-counting IRQ for split-screen effects and
 // software-switchable H/V nametable mirroring.
+//
+// The IRQ counter doesn't really know about scanlines. It's clocked when bit 12
+// of the PPU's address bus ("A12") goes from 0 to 1. A12 selects between the two
+// pattern tables ($0000 and $1000), so when the background uses one and the
+// sprites the other, it rises once per scanline as the PPU switches between
+// fetching background and sprite tiles. The PPU works out when that happens; see
+// "PPU A12" in ppu/index.js.
 // See https://www.nesdev.org/wiki/MMC3
 class Mapper4 extends Mapper0 {
   static mapperName = "MMC3";
@@ -26,6 +33,10 @@ class Mapper4 extends Mapper0 {
     this.irqCounter = 0;
     this.irqLatchValue = 0;
     this.irqEnable = 0;
+    // The IRQ counter follows PPU A12, not a fixed dot of each line (-1
+    // matches no dot). See Mapper0.
+    this.watchesA12 = true;
+    this.irqClockDot = -1;
     this.prgAddressChanged = false;
   }
 
@@ -70,14 +81,19 @@ class Mapper4 extends Mapper0 {
         break;
 
       case 0xc000:
-        // IRQ Counter register
-        this.irqCounter = value;
-        //nes.ppu.mapperIrqCounter = 0;
+        // IRQ latch: the value the counter is reloaded with. The counter
+        // itself isn't affected until it next reloads.
+        // See https://www.nesdev.org/wiki/MMC3#IRQ_latch_($C000-$DFFE,_even)
+        this.irqLatchValue = value;
         break;
 
       case 0xc001:
-        // IRQ Latch register
-        this.irqLatchValue = value;
+        // IRQ reload: clear the counter (the value written is ignored), so
+        // that the next clock reloads it from the latch. A counter of 0
+        // always reloads, so there's no separate "reload pending" flag. This
+        // write doesn't raise an IRQ itself.
+        // See https://www.nesdev.org/wiki/MMC3#IRQ_reload_($C001-$DFFF,_odd)
+        this.irqCounter = 0;
         break;
 
       case 0xe000:
@@ -217,22 +233,28 @@ class Mapper4 extends Mapper0 {
     this.nes.cpu.requestIrq(this.nes.cpu.IRQ_RESET);
   }
 
-  // See Mapper0.irqClocksUntilIrq(). The counter only counts while IRQs
-  // are enabled, and the IRQ fires when it goes below 0.
+  // See Mapper0.irqClocksUntilIrq(). This must follow the same rules as
+  // clockIrqCounter(): from 0, one clock reloads the counter and then it
+  // takes irqLatchValue more to count down to 0 again.
   irqClocksUntilIrq() {
     if (this.irqEnable !== 1) return Infinity;
-    return this.irqCounter > 0 ? this.irqCounter + 1 : 1;
+    return this.irqCounter === 0 ? this.irqLatchValue + 1 : this.irqCounter;
   }
 
+  // Called by the PPU when A12 rises (see Mapper0.watchesA12). The counter
+  // runs whether or not IRQs are enabled. The IRQ is raised whenever a clock
+  // leaves it at 0, even if that's because it was reloaded with 0, so a latch
+  // of 0 gives an IRQ on every clock. (That's the common revision of the chip,
+  // "MMC3B"; the older MMC3A differs.)
+  // See https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
   clockIrqCounter() {
-    if (this.irqEnable === 1) {
+    if (this.irqCounter === 0) {
+      this.irqCounter = this.irqLatchValue;
+    } else {
       this.irqCounter--;
-      if (this.irqCounter < 0) {
-        // Trigger IRQ:
-        //nes.getCpu().doIrq();
-        this.nes.cpu.requestIrq(this.nes.cpu.IRQ_NORMAL);
-        this.irqCounter = this.irqLatchValue;
-      }
+    }
+    if (this.irqCounter === 0 && this.irqEnable === 1) {
+      this.nes.cpu.requestIrq(this.nes.cpu.IRQ_NORMAL);
     }
   }
 

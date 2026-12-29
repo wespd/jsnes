@@ -1017,7 +1017,9 @@ class CPU {
     if (addr < 0x4000 && (addr & 7) <= 2) {
       // $2000-$2002 accesses can change the PPU's upcoming events and its
       // NMI output (enabling NMI or rendering, clearing the VBlank flag),
-      // so re-check them this cycle. (The other registers can't.)
+      // so re-check them this cycle. The other registers can't, with one
+      // exception: $2006 and $2007 can clock the MMC3's IRQ counter, and
+      // then the PPU asks for the re-check itself (see PPU._setA12()).
       ppu.nextEventDot = 0;
     }
   }
