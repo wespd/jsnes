@@ -123,7 +123,12 @@ class PAPU {
     this.frameStep = 0;
     this.countSequence = 0;
     this.sampleCount = 0;
-    this.frameIrqEnabled = false;
+    // At power-on, hardware behaves as if $00 had been written to $4017 just
+    // before the first instruction: 4-step mode (countSequence = 0) with the
+    // frame IRQ *enabled*. A game that never writes $4017 can therefore get
+    // frame IRQs, and sees the flag in $4015 bit 6.
+    // See https://www.nesdev.org/wiki/CPU_power_up_state
+    this.frameIrqEnabled = true;
     this.frameIrqActive = false;
     // Deferred clearing of the frame IRQ flag: on real hardware, reading
     // $4015 doesn't clear bit 6 immediately. The clear takes effect at the

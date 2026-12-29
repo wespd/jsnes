@@ -51,8 +51,6 @@ const KNOWN_FAILURES = {
     "nes.reset() doesn't emulate the reset button yet",
   "apu_reset/works_immediately.nes":
     "nes.reset() doesn't emulate the reset button yet",
-  "blargg_apu_2005.07.30/09.reset_timing.nes":
-    "nes.reset() doesn't emulate the reset button yet",
 
   "blargg_apu_2005.07.30/10.len_halt_timing.nes":
     "length counter writes just before a length clock aren't emulated yet",
