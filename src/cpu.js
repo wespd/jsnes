@@ -1221,6 +1221,39 @@ class CPU {
     }
   }
 
+  // The console's reset button (see NES.resetButton()).
+  //
+  // A 6502 reset is an interrupt sequence like that of an IRQ or NMI, except
+  // that it can't write to memory. So the CPU isn't wiped: A, X, Y and most
+  // of the flags keep their values, SP goes down by 3 as if three bytes had
+  // been pushed, and execution continues from the address stored at $FFFC.
+  // _interruptSequence() does all of that before the next instruction.
+  // See https://www.nesdev.org/wiki/CPU_power_up_state
+  //
+  // What's left to do here is to drop the interrupts and DMA transfers that
+  // were waiting, so that they don't happen to the restarted program. The
+  // PPU and APU must have been reset already.
+  resetButton() {
+    this.irqFlags = 0;
+    this.needNmi = false;
+    this.prevNeedNmi = false;
+    this.forcedNmi = false;
+    this.runIrq = false;
+    this.prevRunIrq = false;
+    // NMIs are triggered by the line changing, so start from its level now.
+    this.nmiLine = this.ppu.nmiOutput;
+
+    this.dmaNeedHalt = false;
+    this.dmcDmaRunning = false;
+    this.dmcNeedDummy = false;
+    this.dmcDmaAbort = false;
+    this.oamDmaRunning = false;
+    this.lastDmaEndCycle = -1;
+    this.abortedDmaCycle = -1;
+
+    this.requestIrq(this.IRQ_RESET);
+  }
+
   // True if any interrupt request is outstanding (used by tests).
   get irqRequested() {
     return this.irqFlags !== 0 || this.resetPending || this.forcedNmi;

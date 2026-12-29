@@ -158,6 +158,49 @@ class PAPU {
     this._scheduleNextEvent();
   }
 
+  // The console's reset button (see NES.resetButton()). The APU is part of
+  // the CPU chip, so it's reset along with the CPU:
+  // - $4015 is cleared, which silences every channel.
+  // - The frame and DMC interrupt flags are cleared.
+  // - The last value written to $4017 is written again, so the frame counter
+  //   restarts in the same mode.
+  // The channels' other registers keep their values.
+  // See https://www.nesdev.org/wiki/CPU_power_up_state
+  resetButton() {
+    this.catchUp(this.nes.cpu.cycles);
+    // Produce the sound from before the reset with the old channel state.
+    this._flushAudio();
+
+    this.updateChannelEnable(0);
+    this.dmc.resetButton();
+    this.triangle.resetPhase();
+
+    this.frameIrqClearPending = false;
+    this.frameIrqClearDelay = 0;
+    this._setFrameIrq(false);
+
+    // Restart the frame counter. countSequence and frameIrqEnabled hold what
+    // was last written to $4017, so they stay as they are.
+    //
+    // The $4017 write happens 9-12 cycles before the first instruction. The
+    // counter starts from 0 here, like at power-on, and then counts through
+    // the CPU's 7-cycle reset sequence, which comes to 11 by the measure of
+    // the apu_reset/4017_timing test ROM. Don't replace this with
+    // writeReg(0x4017, ...): that adds the 3-4 cycle delay of a write by the
+    // CPU, which makes it 7-8. (The test ROMs don't notice, but
+    // test/nes.spec.js does.)
+    this.frameCycleCounter = 0;
+    this.frameStep = 0;
+    this._updateNextFrameEvent();
+    if (this.countSequence === 1) {
+      // Selecting 5-step mode clocks everything once straight away.
+      this.clockQuarterFrame();
+      this.clockHalfFrame();
+    }
+
+    this._scheduleNextEvent();
+  }
+
   // Read $4015 (APU status). Called by the CPU's bus.
   readReg(address) {
     this.catchUp(this.nes.cpu.cycles);

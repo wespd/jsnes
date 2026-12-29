@@ -453,6 +453,31 @@ class PPU {
     }
   }
 
+  // The console's reset button (see NES.resetButton()). Clears PPUCTRL,
+  // PPUMASK, the scroll position, the $2005/$2006 write toggle, the $2007
+  // read buffer and the odd frame flag. Everything else is kept: video
+  // memory, OAM and its address, the VBlank flag, and the current VRAM
+  // address v (only t, the scroll position waiting to be copied to it, is
+  // cleared). See https://www.nesdev.org/wiki/PPU_power_up_state
+  //
+  // nesdev also says the PPU restarts from the top of the picture. We carry
+  // on from the current line and dot instead, so that frames stay the same
+  // length for the host and the CPU and PPU clocks keep their alignment.
+  //
+  // The PPU must be caught up when this is called.
+  resetButton() {
+    this.updateControlReg1(0);
+    this.updateControlReg2(0);
+    this.vramTmpAddress = 0;
+    this.fineX = 0;
+    this.firstWrite = true;
+    this.vramBufferedReadValue = 0;
+    this.oddFrame = false;
+    // Work out the upcoming events and status flags again.
+    this.statusPredValid = false;
+    this.nextEventDot = 0;
+  }
+
   // Update the pipeline's "rendering enabled" state from PPUMASK.
   _applyRenderingEnable() {
     const on = this.f_bgVisibility === 1 || this.f_spVisibility === 1;

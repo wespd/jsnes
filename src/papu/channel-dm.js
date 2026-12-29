@@ -252,6 +252,22 @@ class ChannelDM {
     }
   }
 
+  // The console's reset button (see PAPU.resetButton()). The sample stops as
+  // if $00 had been written to $4015, but right away: a delayed stop or start
+  // from before the reset must not reach the restarted program. As with that
+  // write, a byte already in the sample buffer still plays.
+  resetButton() {
+    this._setIrq(false);
+    this.bytesRemaining = 0;
+    this.startDelay = 0;
+    this.disableDelay = 0;
+    // Too long ago for an "implicit abort" (see _requestDma()).
+    this.lastFetchCycle = -100;
+    // Reset clears all but the lowest bit of the output level.
+    this.outputLevel &= 1;
+    this._updateSample();
+  }
+
   setEnabled(value) {
     this.isEnabled = value;
   }

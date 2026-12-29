@@ -24,6 +24,12 @@ export class NES {
   gameGenie: GameGenie;
   /** Power-cycles the console with the loaded ROM (like loading it again). */
   reset: () => void;
+  /**
+   * Presses the console's reset button: restarts the program but, unlike
+   * reset(), keeps RAM, cartridge RAM, video memory and the mapper's state.
+   * Does nothing if no ROM is loaded. Call it between calls to frame().
+   */
+  resetButton: () => void;
   frame: () => void;
   buttonDown: (controller: ControllerId, button: ButtonKey) => void;
   buttonUp: (controller: ControllerId, button: ButtonKey) => void;
