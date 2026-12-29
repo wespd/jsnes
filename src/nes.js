@@ -52,9 +52,9 @@ class NES {
   // loadROM() again with the same ROM data. It's also how to recover after
   // the emulator has crashed (see `crashed`).
   //
-  // This is *not* the console's reset button, which only resets the CPU and
-  // a few registers and leaves RAM, the PPU and the cartridge's state alone.
-  // See https://www.nesdev.org/wiki/CPU_power_up_state
+  // This is *not* the console's reset button, which restarts the program but
+  // leaves RAM, video memory and the cartridge's state alone. For that, see
+  // resetButton().
   //
   // Cartridge RAM at $6000-$7FFF (including battery-backed save RAM) is
   // cleared too, as it is by loadROM(). Hosts that persist save RAM do so

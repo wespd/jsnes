@@ -183,7 +183,9 @@ The NES class exposes `zapperMove(x, y)`, `zapperFireDown()`, and `zapperFireUp(
 
 ## Error Recovery
 
-The NES has a `crashed` flag that prevents further frame execution after exceptions. Users must call `reset()` or `loadROM()` to recover.
+The NES has a `crashed` flag that prevents further frame execution after exceptions. Users must call `reset()`, `resetButton()` or `loadROM()` to recover.
+
+`reset()` is a power cycle: it rebuilds the CPU, PPU, APU and mapper. `resetButton()` is the console's reset button: it resets the existing CPU, PPU and APU in place (each has its own `resetButton()`) and keeps RAM, video memory and the mapper's state.
 
 ## Development Notes
 
