@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it, beforeEach } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import Mappers from "../src/mappers/index.js";
 import NES from "../src/nes.js";
 import NameTable from "../src/ppu/nametable.js";
@@ -126,6 +127,237 @@ function assertPrgBanks(nes, lowBank, highBank) {
   assert.strictEqual(nes.cpu.mem[0xbfff], lowBank);
   assert.strictEqual(nes.cpu.mem[0xc000], highBank);
   assert.strictEqual(nes.cpu.mem[0xffff], highBank);
+}
+
+// --- Test programs for a real NES ---
+//
+// The mock NES above has no PPU timing, so tests of scanline counters use a
+// real NES running a tiny ROM that's built here. There's no assembler: the
+// programs are arrays of 6502 machine code bytes, mostly made with poke().
+// See https://www.nesdev.org/wiki/Instruction_reference
+
+const RESET_ADDRESS = 0xe000;
+const NMI_ADDRESS = 0xe400;
+const IRQ_ADDRESS = 0xe800;
+const PALETTE_ADDRESS = 0xf000;
+const TILES_ADDRESS = 0xf100;
+const OAM_ADDRESS = 0xf200;
+
+const SEI = 0x78; // ignore IRQs
+const CLI = 0x58; // allow IRQs
+const NOP = 0xea;
+const RTI = 0x40; // return from an interrupt handler
+
+const lowByte = (address) => address & 0xff;
+const highByte = (address) => address >> 8;
+
+// LDA #value / STA address
+function poke(address, value) {
+  return [0xa9, value, 0x8d, lowByte(address), highByte(address)];
+}
+
+// BIT address: reads it, changing only flags.
+function peek(address) {
+  return [0x2c, lowByte(address), highByte(address)];
+}
+
+// JMP address
+function jump(address) {
+  return [0x4c, lowByte(address), highByte(address)];
+}
+
+// Build a ROM image with 32 KB of PRG ROM and 8 KB of CHR ROM. All the code
+// and data is in the last 8 KB ($E000-$FFFF), which MMC3 and MMC5 both map
+// there at power-on.
+function createTestRom({
+  mapper,
+  reset = [SEI, ...jump(RESET_ADDRESS + 1)], // do nothing, forever
+  nmi = [RTI],
+  irq = [RTI],
+  oam = [],
+}) {
+  const prgSize = 0x8000;
+  const chrSize = 0x2000;
+  const data = new Uint8Array(16 + prgSize + chrSize);
+  data.set([0x4e, 0x45, 0x53, 0x1a, prgSize / 0x4000, chrSize / 0x2000]);
+  data[6] = (mapper & 0x0f) << 4;
+  data[7] = mapper & 0xf0;
+
+  const put = (address, bytes) => data.set(bytes, 16 + address - 0x8000);
+  put(RESET_ADDRESS, reset);
+  put(NMI_ADDRESS, nmi);
+  put(IRQ_ADDRESS, irq);
+  for (let i = 0; i < 32; i++) put(PALETTE_ADDRESS + i, [(i * 7) & 0x3f]);
+  for (let i = 0; i < 256; i++) put(TILES_ADDRESS + i, [(i * 29) & 0xff]);
+  put(OAM_ADDRESS, new Array(256).fill(0xff)); // sprites off screen
+  put(OAM_ADDRESS, oam);
+  // The CPU's interrupt vectors: NMI, reset and IRQ.
+  put(
+    0xfffa,
+    [NMI_ADDRESS, RESET_ADDRESS, IRQ_ADDRESS].flatMap((address) => [
+      lowByte(address),
+      highByte(address),
+    ]),
+  );
+
+  // Any varied pattern will do for the tiles, so that a change in scrolling
+  // or pattern table shows up in the picture.
+  for (let i = 0; i < chrSize; i++) {
+    data[16 + prgSize + i] = (i * 73 + (i >> 5) * 41) & 0xff;
+  }
+  return data;
+}
+
+// The start of a reset routine: load the palette, a nametable and the
+// sprites, with rendering and interrupts off.
+function setUpGraphics() {
+  return [
+    SEI,
+    ...poke(0x4017, 0x40), // no IRQs from the APU's frame counter
+    ...poke(0x2000, 0),
+    ...poke(0x2001, 0),
+    ...poke(0x2006, 0x3f), // palette RAM is at $3F00
+    ...poke(0x2006, 0x00),
+    ...[0xa2, 0x00], // LDX #0
+    ...[0xbd, lowByte(PALETTE_ADDRESS), highByte(PALETTE_ADDRESS)], // LDA abs,X
+    ...[0x8d, 0x07, 0x20], // STA $2007
+    ...[0xe8, 0xe0, 0x20, 0xd0, 0xf5], // INX / CPX #32 / BNE to the LDA
+    ...poke(0x2006, 0x20), // the first nametable is at $2000
+    ...poke(0x2006, 0x00),
+    ...[0xa0, 0x04, 0xa2, 0x00], // LDY #4 / LDX #0
+    ...[0xbd, lowByte(TILES_ADDRESS), highByte(TILES_ADDRESS)], // LDA abs,X
+    ...[0x8d, 0x07, 0x20], // STA $2007
+    ...[0xe8, 0xd0, 0xf7], // INX / BNE to the LDA
+    ...[0x88, 0xd0, 0xf4], // DEY / BNE to the LDA
+    ...poke(0x2003, 0),
+    ...poke(0x4014, highByte(OAM_ADDRESS)), // OAM DMA
+  ];
+}
+
+function createTestNes(rom) {
+  const nes = new NES({ emulateSound: false });
+  nes.loadROM(rom);
+  return nes;
+}
+
+// A NES with rendering off whose program does nothing, for tests that make
+// the CPU's bus accesses themselves with cpu.read() and cpu.write(). Each of
+// those takes one CPU cycle, or 3 PPU dots.
+function createIdleNes(mapper, extraDots = 0) {
+  const nes = createTestNes(createTestRom({ mapper }));
+  // Start with a different CPU/PPU clock alignment (see runAccuracyCoin() in
+  // accuracycoin.spec.js).
+  for (let i = 0; i < extraDots; i++) nes.ppu._tick();
+  nes.frame();
+  nes.cpu.write(0x4017, 0x40); // no IRQs from the APU's frame counter
+  nes.cpu.irqRequested = false;
+  return nes;
+}
+
+// Run the dots that the PPU still owes: it normally lags behind the CPU (see
+// "Catch-up" in ppu/index.js).
+function catchUpPpu(nes) {
+  nes.cpu.flushPpuCycles();
+  nes.ppu.catchUp();
+}
+
+// Let CPU cycles pass until the PPU is on `line`, at `dot` or just after it.
+function runToDot(nes, line, dot) {
+  do {
+    nes.cpu.read(0);
+    catchUpPpu(nes);
+  } while (nes.ppu.line !== line || nes.ppu.dot < dot);
+}
+
+// Point the PPU's address register (v) at `address`.
+function setPpuAddress(nes, address) {
+  nes.cpu.write(0x2006, highByte(address));
+  nes.cpu.write(0x2006, lowByte(address));
+}
+
+function writeOam(nes, bytes) {
+  nes.cpu.write(0x2003, 0);
+  for (let i = 0; i < 256; i++) nes.cpu.write(0x2004, bytes[i] ?? 0xff);
+}
+
+// Count calls of the mapper's clockIrqCounter() from now on.
+function countClocks(nes) {
+  const clocks = { count: 0 };
+  const clock = nes.mmap.clockIrqCounter;
+  nes.mmap.clockIrqCounter = function () {
+    clocks.count++;
+    clock.call(this);
+  };
+  return clocks;
+}
+
+// Run the PPU in step with the CPU on every cycle. Normally it runs in
+// batches and predicts when it will next do something that the CPU could
+// notice, such as raising an IRQ. A prediction that's too late delays the
+// IRQ, and then a normal run differs from one that never predicts.
+function keepPpuInStep(nes) {
+  nes.ppu._scheduleNextEvent = function () {
+    this.nextEventDot = 0;
+  };
+  nes.ppu.nextEventDot = 0;
+  nes.cpu.nextEvent = 0;
+}
+
+// Log the cycle on which the CPU starts each interrupt, and its handler. Use
+// this after fromJSON(), which replaces nes.cpu.
+function logInterrupts(nes) {
+  const log = [];
+  const cpu = nes.cpu;
+  const interruptSequence = cpu._interruptSequence;
+  cpu._interruptSequence = function (...args) {
+    const cycle = this.cycles;
+    interruptSequence.apply(this, args);
+    log.push({ cycle, handler: this.REG_PC });
+  };
+  return log;
+}
+
+// Run both consoles and check that they draw the same frames and take the
+// same interrupts on the same cycles. Returns the number of IRQs.
+function assertSameRun(nesA, nesB, frames, name) {
+  const logA = logInterrupts(nesA);
+  const logB = logInterrupts(nesB);
+  let irqs = 0;
+  for (let i = 0; i < frames; i++) {
+    logA.length = 0;
+    logB.length = 0;
+    nesA.frame();
+    nesB.frame();
+    assert.deepEqual(logA, logB, `${name}: interrupts, frame ${i}`);
+    assert.ok(
+      isDeepStrictEqual(nesA.ppu.buffer, nesB.ppu.buffer),
+      `${name}: picture, frame ${i}`,
+    );
+    irqs += logA.filter(({ handler }) => handler === IRQ_ADDRESS).length;
+  }
+  return irqs;
+}
+
+// A random number generator with a seed (mulberry32), so that a failure can
+// be repeated. Returns functions that pick an integer below n, and one of the
+// arguments.
+function createRandom(seed) {
+  const below = (n) => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  const pick = (...options) => options[below(options.length)];
+  return { below, pick };
+}
+
+// A main loop that does nothing useful. The CPU emulates each kind
+// differently: it skips iterations of loops that only read, and answers some
+// $2002 reads without catching the PPU up.
+function randomMainLoop({ pick }, address) {
+  const body = pick([], [0xe6, 0x10] /* INC $10 */, peek(0x2002));
+  return [...body, ...jump(address)];
 }
 
 describe("Mappers", function () {
@@ -371,6 +603,565 @@ describe("MMC3 (Mapper 4)", function () {
 
     mapper.write(0xbffe, 0x00); // should decode as $A000
     assert.strictEqual(mirroring, mockNes.rom.VERTICAL_MIRRORING);
+  });
+});
+
+// --- MMC3 IRQ counter ---
+//
+// The MMC3 counts rises of A12, bit 12 of the PPU's address bus, which
+// normally happen once per scanline. The mmc3_test_2 ROMs (see
+// nes-test-roms-mappers.spec.js) check most of this on the hardware's terms.
+// These tests cover what they don't: the filter, the number of clocks per
+// frame, save states, and whether the lazy PPU delivers IRQs on time.
+// See https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+describe("MMC3 IRQ counter", function () {
+  describe("registers", function () {
+    let nes = null;
+    let mapper = null;
+
+    beforeEach(function () {
+      nes = createIdleNes(4);
+      mapper = nes.mmap;
+    });
+
+    it("reloads from the latch, counts down and raises an IRQ at 0", function () {
+      nes.cpu.write(0xc000, 2); // latch
+      nes.cpu.write(0xc001, 0); // reload on the next clock
+      nes.cpu.write(0xe001, 0); // enable IRQs
+
+      const steps = [];
+      for (let i = 0; i < 3; i++) {
+        mapper.clockIrqCounter();
+        steps.push([mapper.irqCounter, nes.cpu.irqRequested]);
+      }
+      assert.deepEqual(steps, [
+        [2, false],
+        [1, false],
+        [0, true],
+      ]);
+    });
+
+    it("raises an IRQ on every clock with a latch of 0", function () {
+      nes.cpu.write(0xc000, 0);
+      nes.cpu.write(0xc001, 0);
+      for (let i = 0; i < 3; i++) {
+        nes.cpu.write(0xe000, 0); // acknowledge the last IRQ
+        nes.cpu.write(0xe001, 0);
+        assert.equal(nes.cpu.irqRequested, false);
+        mapper.clockIrqCounter();
+        assert.equal(nes.cpu.irqRequested, true);
+      }
+    });
+
+    it("doesn't change the counter on a $C000 write", function () {
+      nes.cpu.write(0xc000, 5);
+      nes.cpu.write(0xc001, 0);
+      mapper.clockIrqCounter();
+      mapper.clockIrqCounter();
+      assert.equal(mapper.irqCounter, 4);
+
+      nes.cpu.write(0xc000, 1);
+      assert.equal(mapper.irqCounter, 4);
+      assert.equal(mapper.irqLatchValue, 1);
+    });
+
+    it("clears the counter on a $C001 write without raising an IRQ", function () {
+      nes.cpu.write(0xc000, 5);
+      nes.cpu.write(0xc001, 0);
+      nes.cpu.write(0xe001, 0);
+      mapper.clockIrqCounter();
+      assert.equal(mapper.irqCounter, 5);
+
+      nes.cpu.write(0xc001, 0xff); // the value is ignored
+      assert.equal(mapper.irqCounter, 0);
+      assert.equal(mapper.irqLatchValue, 5);
+      assert.equal(nes.cpu.irqRequested, false);
+    });
+
+    it("keeps counting while IRQs are disabled", function () {
+      nes.cpu.write(0xc000, 1);
+      nes.cpu.write(0xc001, 0);
+      nes.cpu.write(0xe000, 0); // disable IRQs
+
+      const counts = [];
+      for (let i = 0; i < 4; i++) {
+        mapper.clockIrqCounter();
+        counts.push(mapper.irqCounter);
+      }
+      assert.deepEqual(counts, [1, 0, 1, 0]);
+      assert.equal(nes.cpu.irqRequested, false);
+    });
+  });
+
+  describe("A12 changes made by the CPU", function () {
+    // While the PPU isn't rendering, its address bus shows v, the address
+    // that the CPU sets through $2006 and that $2007 accesses increment.
+
+    it("is clocked when a $2006 write raises A12, and only then", function () {
+      const nes = createIdleNes(4);
+      const clocks = countClocks(nes);
+      setPpuAddress(nes, 0x0000);
+      assert.equal(clocks.count, 0);
+      setPpuAddress(nes, 0x1000); // 0 to 1
+      assert.equal(clocks.count, 1);
+      setPpuAddress(nes, 0x1fff); // stays 1
+      setPpuAddress(nes, 0x0000); // 1 to 0
+      assert.equal(clocks.count, 1);
+    });
+
+    it("is clocked when a $2007 access increments v to $1000", function () {
+      const accesses = {
+        read: (nes) => nes.cpu.read(0x2007),
+        write: (nes) => nes.cpu.write(0x2007, 0),
+      };
+      for (const [name, access] of Object.entries(accesses)) {
+        const nes = createIdleNes(4);
+        const clocks = countClocks(nes);
+        setPpuAddress(nes, 0x0fff);
+        assert.equal(clocks.count, 0, name);
+        access(nes);
+        assert.equal(nes.ppu.vramAddress, 0x1000, name);
+        assert.equal(clocks.count, 1, name);
+      }
+    });
+
+    it("works for mapper 118, which contains an MMC3", function () {
+      const nes = createIdleNes(118);
+      assert.equal(nes.mmap.constructor.mapperName, "TxSROM");
+      const clocks = countClocks(nes);
+      setPpuAddress(nes, 0x1000);
+      assert.equal(clocks.count, 1);
+    });
+
+    // The next two have fixed expected results because the "in step" tests
+    // below can't find a wrong rule for A12: both of their runs would follow
+    // it. Games write $2006 during rendering to split the screen.
+
+    it("ignores $2006 writes while the PPU is rendering", function () {
+      // Both pattern tables at $0000, so fetches never raise A12 either.
+      const nes = createIdleNes(4);
+      nes.cpu.write(0x2000, 0x00);
+      nes.cpu.write(0x2001, 0x18); // show the background and sprites
+      runToDot(nes, 100, 20);
+      setPpuAddress(nes, 0x0000);
+      assert.equal(nes.ppu.vramAddress & 0x1000, 0);
+
+      const clocks = countClocks(nes);
+      setPpuAddress(nes, 0x1000);
+      assert.equal(nes.ppu.vramAddress & 0x1000, 0x1000);
+      assert.equal(nes.ppu.line, 100);
+      runToDot(nes, 101, 0);
+      assert.equal(clocks.count, 0);
+    });
+
+    it("is clocked when turning rendering off puts v back on the bus", function () {
+      const nes = createIdleNes(4);
+      nes.cpu.write(0x2000, 0x00);
+      nes.cpu.write(0x2001, 0x18);
+      runToDot(nes, 100, 20);
+      setPpuAddress(nes, 0x1000);
+
+      const clocks = countClocks(nes);
+      nes.cpu.write(0x2001, 0x00);
+      runToDot(nes, 100, 60);
+      assert.equal(clocks.count, 1);
+      runToDot(nes, 245, 0);
+      assert.equal(clocks.count, 1);
+    });
+  });
+
+  it("ignores a rise after A12 was low for less than 9 dots", function () {
+    // CPU accesses are 3 dots apart, so tell the PPU directly.
+    const nes = createIdleNes(4);
+    catchUpPpu(nes);
+    const ppu = nes.ppu;
+    const clocks = countClocks(nes);
+    let time = ppu.dotsRun;
+    ppu._setA12(1, time); // it has been low since power-on
+    assert.equal(clocks.count, 1);
+
+    clocks.count = 0;
+    time += 10;
+    ppu._setA12(0, time);
+    ppu._setA12(1, time + 8);
+    assert.equal(clocks.count, 0);
+
+    time += 20;
+    ppu._setA12(0, time);
+    ppu._setA12(1, time + 9);
+    assert.equal(clocks.count, 1);
+  });
+
+  describe("clocks per frame", function () {
+    // `control` is the $2000 value: bit 3 is the pattern table of 8x8
+    // sprites, bit 4 that of the background, and bit 5 selects 8x16 sprites.
+    function clocksPerFrame(control, oam = []) {
+      const nes = createIdleNes(4);
+      writeOam(nes, oam);
+      nes.cpu.write(0x2000, control);
+      nes.cpu.write(0x2005, 0); // no scrolling
+      nes.cpu.write(0x2005, 0);
+      nes.cpu.write(0x2001, 0x18);
+      // Let rendering settle.
+      nes.frame();
+      nes.frame();
+      catchUpPpu(nes);
+      // v is on the bus during VBlank, so its bit 12 matters too.
+      assert.equal(nes.ppu.vramAddress & 0x1000, 0);
+
+      const clocks = countClocks(nes);
+      const counts = [];
+      for (let i = 0; i < 2; i++) {
+        clocks.count = 0;
+        nes.frame();
+        catchUpPpu(nes);
+        counts.push(clocks.count);
+      }
+      assert.equal(counts[0], counts[1]); // odd and even frames
+      return counts[0];
+    }
+
+    // Eight sprites side by side, on 16 lines when they're 8x16. That's the
+    // most a line can have, so there are no unused slots on those lines.
+    function rowOfSprites(tiles) {
+      return tiles.flatMap((tile, i) => [100, tile, 0, i * 16]);
+    }
+
+    it("has one per rendered line with sprites at $1000", function () {
+      // 240 visible lines and the pre-render line.
+      assert.equal(clocksPerFrame(0x08), 241);
+    });
+
+    it("has one more with the background at $1000", function () {
+      // This is a known simplification, not what the hardware does on every
+      // frame. A12 is low throughout VBlank here, so the first background
+      // tile of the pre-render line clocks the counter as well as the first
+      // tile fetched for line 0. nesdev says that real hardware does that
+      // "every other vertical redraw", which would be 241 and 242 in turn.
+      // Never doing it (241) fails mmc3_test_2/4-scanline_timing. See
+      // PPU._trackA12().
+      assert.equal(clocksPerFrame(0x10), 242);
+    });
+
+    it("has one per rendered line with 8x16 sprites off screen", function () {
+      // Unused sprite slots fetch tile $FF, which is in the table at $1000.
+      assert.equal(clocksPerFrame(0x20), 241);
+    });
+
+    it("has none with everything at $0000", function () {
+      assert.equal(clocksPerFrame(0x00), 0);
+    });
+
+    it("has up to four per line with 8x16 sprites from both tables", function () {
+      // Bit 0 of an 8x16 sprite's tile number selects its table. Alternating
+      // them raises A12 four times, 16 dots apart, on 16 of the 241 lines.
+      const oam = rowOfSprites([0, 1, 2, 3, 4, 5, 6, 7]);
+      assert.equal(clocksPerFrame(0x20, oam), 241 - 16 + 16 * 4);
+    });
+
+    it("has none on lines full of 8x16 sprites from $0000", function () {
+      const oam = rowOfSprites([0, 2, 4, 6, 8, 10, 12, 14]);
+      assert.equal(clocksPerFrame(0x20, oam), 241 - 16);
+    });
+  });
+
+  describe("save states", function () {
+    // As a host would store it.
+    const saveState = (nes) => JSON.parse(JSON.stringify(nes.toJSON()));
+
+    function restoreState(rom, state) {
+      const nes = createTestNes(rom);
+      nes.fromJSON(state);
+      return nes;
+    }
+
+    // Sets the counter up once and then leaves it running, with an IRQ every
+    // 8 clocks that changes the colors (bits 5-7 of $2001 tint the screen).
+    function createFreeRunningRom() {
+      const reset = [
+        ...setUpGraphics(),
+        ...poke(0xc000, 7),
+        ...poke(0xc001, 0),
+        ...poke(0xe001, 0),
+        ...poke(0x2000, 0x88), // NMI on, sprites at $1000
+        ...poke(0x2001, 0x1e),
+        CLI,
+      ];
+      return createTestRom({
+        mapper: 4,
+        reset: [...reset, ...jump(RESET_ADDRESS + reset.length)],
+        nmi: [
+          ...poke(0x2005, 0),
+          ...poke(0x2005, 0),
+          ...poke(0x2001, 0x1e),
+          RTI,
+        ],
+        irq: [
+          ...poke(0xe000, 0),
+          ...poke(0xe001, 0),
+          ...poke(0x2001, 0x3e),
+          RTI,
+        ],
+      });
+    }
+
+    it("continues identically with a reload pending", function () {
+      const rom = createFreeRunningRom();
+      const nes = createTestNes(rom);
+      for (let i = 0; i < 6; i++) nes.frame();
+      assert.notEqual(nes.mmap.irqCounter, 0);
+      nes.cpu.write(0xc001, 0);
+
+      const restored = restoreState(rom, saveState(nes));
+      assert.equal(restored.mmap.irqCounter, 0);
+      assert.equal(restored.mmap.irqLatchValue, 7);
+      const irqs = assertSameRun(nes, restored, 30, "restored");
+      assert.ok(irqs >= 30, `only ${irqs} IRQs`);
+    });
+
+    it("remembers how long A12 has been low", function () {
+      const rom = createTestRom({ mapper: 4 });
+      const nes = createIdleNes(4);
+      setPpuAddress(nes, 0x1000);
+      setPpuAddress(nes, 0x0000);
+      const state = saveState(nes);
+      assert.equal(state.ppu.a12LowDots, 3);
+
+      // The second of these $2006 writes raises A12 after 6 dots: too soon.
+      const restored = restoreState(rom, state);
+      const clocks = countClocks(restored);
+      setPpuAddress(restored, 0x1000);
+      assert.equal(restored.ppu.a12High, true);
+      assert.equal(clocks.count, 0);
+    });
+
+    it("keeps the A12 fields through JSON", function () {
+      // Stop during a pattern fetch from $1000, while v is $0000. A12 is high
+      // then, but a state without the fields would be loaded with it low.
+      const rom = createTestRom({ mapper: 4 });
+      const nes = createIdleNes(4);
+      nes.cpu.write(0x2000, 0x10); // background at $1000
+      nes.cpu.write(0x2001, 0x18);
+      runToDot(nes, 100, 20);
+      while (!nes.ppu.a12High) {
+        nes.cpu.read(0);
+        catchUpPpu(nes);
+      }
+      const state = saveState(nes);
+      assert.equal(state.ppu.a12High, true);
+      assert.ok(state.ppu.a12LowDots > 0);
+
+      const again = saveState(restoreState(rom, state));
+      assert.equal(again.ppu.a12High, state.ppu.a12High);
+      assert.equal(again.ppu.a12LowDots, state.ppu.a12LowDots);
+    });
+
+    it("loads version 2 states from before the A12 fields existed", function () {
+      const rom = createFreeRunningRom();
+      const nes = createTestNes(rom);
+      for (let i = 0; i < 6; i++) nes.frame();
+      const state = saveState(nes);
+      assert.equal(state.version, 2);
+      delete state.ppu.a12High;
+      delete state.ppu.a12LowDots;
+
+      const restored = restoreState(rom, state);
+      const check = () => {
+        assert.equal(typeof restored.ppu.a12High, "boolean");
+        for (const value of [
+          restored.ppu.a12LowSince,
+          restored.mmap.irqCounter,
+          restored.mmap.irqLatchValue,
+          restored.mmap.irqEnable,
+        ]) {
+          assert.ok(Number.isFinite(value), `${value}`);
+        }
+      };
+      check();
+      const log = logInterrupts(restored);
+      for (let i = 0; i < 3; i++) restored.frame();
+      check();
+      assert.ok(log.some(({ handler }) => handler === IRQ_ADDRESS));
+    });
+  });
+
+  describe("IRQ timing with the lazy PPU", function () {
+    // A program that sets the PPU and the counter up at random, and changes
+    // them again in its interrupt handlers.
+    function createRandomRom(seed) {
+      const random = createRandom(seed);
+      const { below, pick } = random;
+      // 8x16 sprites get the largest share because their clocks are the
+      // hardest to predict: a line can have from none to four.
+      const spriteSize = pick(0x00, 0x20, 0x20);
+      const control = () => 0x80 | spriteSize | pick(0x00, 0x08, 0x10, 0x18);
+      const latch = () => pick(below(4), below(16), below(64));
+
+      // Rows of eight sprites that share their lines. In most programs their
+      // tile numbers alternate between even and odd, which for 8x16 sprites
+      // means between the two pattern tables.
+      const alternate = below(4) !== 0;
+      const oam = [];
+      for (let row = 0; row < 8; row++) {
+        const y = below(232);
+        for (let i = 0; i < 8; i++) {
+          const tile = alternate ? (below(128) << 1) | (i & 1) : below(256);
+          oam.push(y, tile, below(4), below(256));
+        }
+      }
+
+      const change = () =>
+        pick(
+          () => poke(0x2000, control()),
+          () => poke(0x2001, pick(0x1e, 0x1e, 0x18, 0x08, 0x10, 0x00)),
+          () => [...poke(0x2006, below(0x40)), ...poke(0x2006, below(256))],
+          () => [...poke(0x2005, below(256)), ...poke(0x2005, below(240))],
+          () => poke(0xc000, latch()),
+          () => poke(0xc001, 0),
+          () => new Array(below(60)).fill(NOP),
+        )();
+      const changes = (n) => Array.from({ length: below(n) }, change).flat();
+
+      const reset = [
+        ...setUpGraphics(),
+        ...poke(0xc000, latch()),
+        ...poke(0xc001, 0),
+        ...poke(0xe001, 0),
+        ...poke(0x2000, control()),
+        CLI,
+      ];
+      return createTestRom({
+        mapper: 4,
+        reset: [
+          ...reset,
+          ...randomMainLoop(random, RESET_ADDRESS + reset.length),
+        ],
+        nmi: [
+          ...peek(0x2002),
+          ...poke(0x2005, below(256)),
+          ...poke(0x2005, below(240)),
+          ...poke(0x2000, control()),
+          ...poke(0x2001, 0x1e),
+          ...changes(3),
+          ...poke(0xe001, 0),
+          RTI,
+        ],
+        irq: [
+          ...poke(0xe000, 0), // acknowledge
+          ...changes(3),
+          ...poke(0xe001, 0),
+          ...changes(3),
+          RTI,
+        ],
+        oam,
+      });
+    }
+
+    it("matches a PPU that's always in step, for random programs", function () {
+      let irqs = 0;
+      for (let seed = 1; seed <= 100; seed++) {
+        const rom = createRandomRom(seed);
+        const nes = createTestNes(rom);
+        const inStep = createTestNes(rom);
+        keepPpuInStep(inStep);
+        irqs += assertSameRun(nes, inStep, 12, `seed ${seed}`);
+      }
+      assert.ok(irqs > 10000, `only ${irqs} IRQs`);
+    });
+
+    // When rendering stops at the end of line 239, v goes back on the bus, so
+    // A12 can rise at line 240, dot 0. This enables IRQs around then, one CPU
+    // cycle later on each frame. Random programs rarely do.
+    function sweepIrqEnable(extraDots, inStep) {
+      const nes = createIdleNes(4, extraDots);
+      if (inStep) keepPpuInStep(nes);
+      const { cpu, ppu, mmap } = nes;
+      cpu.write(0xc000, 0); // an IRQ on every clock
+      cpu.write(0xc001, 0);
+      cpu.write(0x2000, 0x08); // sprites at $1000, background at $0000
+      cpu.write(0x2005, 0);
+      cpu.write(0x2005, 1); // makes bit 12 of v 1 at line 240
+      cpu.write(0x2001, 0x18);
+
+      // Note where the PPU is when each write reaches the mapper.
+      let position = null;
+      const write = mmap.write;
+      mmap.write = function (address, value) {
+        if (address === 0xe001) position = { line: ppu.line, dot: ppu.dot };
+        write.call(this, address, value);
+      };
+
+      const results = [];
+      for (let delay = 0; delay < 12; delay++) {
+        cpu.write(0xe000, 0);
+        runToDot(nes, 239, 318);
+        for (let i = 0; i < delay; i++) cpu.read(0);
+        cpu.write(0xe001, 0);
+        const start = cpu.cycles;
+        while (!cpu.irqRequested) {
+          cpu.read(0);
+          assert.ok(cpu.cycles - start < 30000, "no IRQ");
+        }
+        results.push({ ...position, wait: cpu.cycles - start });
+      }
+      return results;
+    }
+
+    it("is on time when IRQs are enabled at the end of line 239", function () {
+      const results = [];
+      // One CPU cycle is 3 dots, so a single alignment may miss some dots.
+      for (const extraDots of [0, 1, 2]) {
+        const normal = sweepIrqEnable(extraDots, false);
+        const inStep = sweepIrqEnable(extraDots, true);
+        assert.deepEqual(normal, inStep, `${extraDots} extra dots`);
+        results.push(...normal);
+      }
+      // A write at dot 338 takes dots 338-340, so the prediction is made just
+      // before line 240, dot 0, whose clock must not be missed. The sweep
+      // proves nothing unless it gets there.
+      const critical = results.filter((r) => r.line === 239 && r.dot === 338);
+      assert.ok(critical.length > 0, "never wrote at line 239, dot 338");
+      for (const { wait } of critical) assert.equal(wait, 1);
+    });
+
+    // Turning rendering on in the middle of a line leaves A12 in a state that
+    // normal rendering never does, such as low for a long time just before a
+    // line that starts with a background tile from $1000.
+    function sweepRenderingEnable(control, latch, inStep) {
+      const nes = createIdleNes(4);
+      if (inStep) keepPpuInStep(nes);
+      const { cpu } = nes;
+      cpu.write(0x2000, control);
+      cpu.write(0xc000, latch);
+      const waits = [];
+      for (let i = 0; i < 230; i++) {
+        cpu.write(0x2001, 0x00);
+        setPpuAddress(nes, 0x0000); // A12 low
+        cpu.write(0xe000, 0);
+        cpu.write(0xc001, 0);
+        cpu.write(0xe001, 0);
+        // Start each try at a different dot, on any line.
+        for (let j = 0; j < i % 115; j++) cpu.read(0);
+        cpu.write(0x2001, 0x18);
+        const start = cpu.cycles;
+        while (!cpu.irqRequested && cpu.cycles - start < 600) cpu.read(0);
+        waits.push(cpu.cycles - start);
+      }
+      return waits;
+    }
+
+    it("is on time when rendering is turned on in the middle of a line", function () {
+      // Every combination of pattern tables, for 8x8 and 8x16 sprites.
+      for (const control of [0x00, 0x08, 0x10, 0x18, 0x20, 0x30]) {
+        for (const latch of [0, 1, 4]) {
+          assert.deepEqual(
+            sweepRenderingEnable(control, latch, false),
+            sweepRenderingEnable(control, latch, true),
+            `$2000 = ${control}, latch ${latch}`,
+          );
+        }
+      }
+    });
   });
 });
 
@@ -829,5 +1620,75 @@ describe("MMC5 (Mapper 5)", function () {
       // Verify multiplier still works after restore
       assert.strictEqual(mapper2.load(0x5205), (7 * 11) & 0xff);
     });
+  });
+});
+
+// The MMC5 counts scanlines by watching the PPU's nametable fetches, not A12.
+// JSNES clocks its counter at a fixed dot of each line (Mapper0.irqClockDot).
+// See https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+describe("MMC5 scanline counter on a real NES", function () {
+  it("isn't clocked by A12", function () {
+    const nes = createIdleNes(5);
+    nes.cpu.write(0x2001, 0x18);
+    nes.frame();
+    nes.cpu.write(0x2001, 0x00);
+    catchUpPpu(nes);
+    const before = nes.mmap.irqCounter;
+    assert.notEqual(before, 0);
+
+    const clocks = countClocks(nes);
+    for (let i = 0; i < 4; i++) {
+      setPpuAddress(nes, 0x0000);
+      nes.cpu.read(0); // keep A12 low for long enough for an MMC3
+      nes.cpu.read(0);
+      setPpuAddress(nes, 0x1000);
+    }
+    assert.equal(clocks.count, 0);
+    assert.equal(nes.mmap.irqCounter, before);
+  });
+
+  it("raises IRQs on the same cycles as with a PPU that's always in step", function () {
+    // $5203 is the line to interrupt on, writing $80 to $5204 enables the
+    // IRQ, and reading $5204 acknowledges it.
+    function createRandomRom(seed) {
+      const random = createRandom(seed);
+      const { below, pick } = random;
+      const reset = [
+        ...setUpGraphics(),
+        ...poke(0x5203, 1 + below(200)),
+        ...poke(0x5204, 0x80),
+        ...poke(0x2000, 0x88),
+        CLI,
+      ];
+      return createTestRom({
+        mapper: 5,
+        reset: [
+          ...reset,
+          ...randomMainLoop(random, RESET_ADDRESS + reset.length),
+        ],
+        nmi: [
+          ...poke(0x2005, below(256)),
+          ...poke(0x2005, below(240)),
+          ...poke(0x2001, 0x1e),
+          ...poke(0x5203, 1 + below(200)),
+          RTI,
+        ],
+        irq: [
+          ...peek(0x5204),
+          ...poke(0x2001, pick(0x1e, 0x3e, 0x18)),
+          ...poke(0x5203, 1 + below(239)),
+          RTI,
+        ],
+      });
+    }
+
+    for (let seed = 1; seed <= 10; seed++) {
+      const rom = createRandomRom(seed);
+      const nes = createTestNes(rom);
+      const inStep = createTestNes(rom);
+      keepPpuInStep(inStep);
+      const irqs = assertSameRun(nes, inStep, 12, `seed ${seed}`);
+      assert.ok(irqs > 0, `seed ${seed}: no IRQs`);
+    }
   });
 });

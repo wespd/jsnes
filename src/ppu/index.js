@@ -192,6 +192,11 @@ class PPU {
     // watchesA12. See "PPU A12" below.
     this.a12High = false;
     this.a12LowSince = 0;
+    // Used by _predictA12(), which looks for a future clock: whether it's
+    // running, how many more clocks it has to find, and when the last came.
+    this.a12Predicting = false;
+    this.a12Seeking = 0;
+    this.a12FoundAt = 0;
     // Set when VBlank starts; tells the frame loop the frame is complete.
     this.frameEnded = false;
 
@@ -709,6 +714,11 @@ class PPU {
       if (this.a12High) return;
       this.a12High = true;
       if (time - this.a12LowSince >= A12_MIN_LOW) {
+        if (this.a12Predicting) {
+          // This clock is still to come, so don't clock the counter yet.
+          if (--this.a12Seeking === 0) this.a12FoundAt = time;
+          return;
+        }
         this.nes.mmap.clockIrqCounter();
         // The counter has changed, so predict the next IRQ again.
         this.nextEventDot = 0;
@@ -733,6 +743,10 @@ class PPU {
   _trackA12(line, from, to, start, renderingOn) {
     if (!renderingOn || (line >= 240 && line !== 261)) {
       this._setA12((this.vramAddress >> 12) & 1, start);
+      return;
+    }
+    if (from === 0 && to === 341 && line < 240) {
+      this._trackA12Line(start);
       return;
     }
     const offset = start - from; // dot + offset is in dotsRun units
@@ -765,10 +779,16 @@ class PPU {
         // 8x16 sprites: bit 0 of each sprite's tile number selects its
         // table. Unused slots are fetched too; their tile number is $FF, so
         // they use $1000.
-        for (let slot = 0; slot < 8; slot++) {
-          const dot = 257 + slot * 8;
-          const table = this.secondaryOAM[slot * 4 + 1] & 1;
-          this._trackA12Tiles(from, to, dot, dot + 8, offset, table);
+        // Neighbouring slots with the same table make one run.
+        const oam = this.secondaryOAM;
+        let slot = 0;
+        while (slot < 8) {
+          const first = 257 + slot * 8;
+          const table = oam[slot * 4 + 1] & 1;
+          do {
+            slot++;
+          } while (slot < 8 && (oam[slot * 4 + 1] & 1) === table);
+          this._trackA12Tiles(from, to, first, 257 + slot * 8, offset, table);
         }
       }
     }
@@ -778,6 +798,32 @@ class PPU {
     if (to > 337) {
       this._setA12(0, offset + Math.max(from, 337));
     }
+  }
+
+  // The same as _trackA12() for a whole visible line, which is by far the most
+  // common case, so it's worth a shortcut. Only the changes that matter to the
+  // filter are followed, not the short gaps between tiles of the same table.
+  _trackA12Line(start) {
+    const rise = A12_PATTERN_DOT - 1; // from the first dot of a tile
+    const bgTable = this.f_bgPatternTable;
+    this._setA12(bgTable, start);
+    this._setA12(0, start + 257);
+    if (this.f_spriteSize === 0) {
+      if (this.f_spPatternTable === 1) this._setA12(1, start + 257 + rise);
+    } else {
+      const oam = this.secondaryOAM;
+      let last = 0;
+      for (let slot = 0; slot < 8; slot++) {
+        const table = oam[slot * 4 + 1] & 1;
+        if (table === last) continue;
+        last = table;
+        const dot = 257 + slot * 8;
+        this._setA12(table, start + (table === 1 ? dot + rise : dot));
+      }
+    }
+    this._setA12(0, start + 321);
+    if (bgTable === 1) this._setA12(1, start + 321 + rise);
+    this._setA12(0, start + 337);
   }
 
   // The part of _trackA12() for dots [first, end), a run of 8-dot tile
@@ -812,62 +858,81 @@ class PPU {
   // The number of dots until the n-th clock from now of a counter that
   // follows A12, for _scheduleNextEvent(). (Rendering is enabled.)
   //
-  // This gives the *earliest* dot on which that clock could come, not the
-  // exact one. Too early is harmless: the PPU runs in step with the CPU for
-  // one cycle and then predicts again. Too late would delay the IRQ.
+  // This gives the *earliest* dot on which that clock could come, not always
+  // the exact one. Too early is harmless: the PPU runs in step with the CPU
+  // for one cycle and then predicts again (though doing that a lot is slow).
+  // Too late would delay the IRQ.
   _dotsUntilA12Clock(n) {
     let line = this.line;
-    let dot = this.dot;
     if (line >= 240 && line !== 261) {
       // On dot 0 of line 240 the bus goes back to showing v, so A12 may rise.
       // If we're at that dot, it hasn't run yet: its clock is still to come.
-      if (line === 240 && dot === 0) return 0;
+      if (line === 240 && this.dot === 0) return 0;
       // After it nothing changes until the pre-render line, unless the CPU
       // changes v, and then _setA12() has the prediction redone.
       return this._dotsUntil(261, 0);
     }
-    if (line === 261) line = -1; // the line before line 0
 
-    // The most clocks a line can have. With 8x16 sprites, that's when the 8
-    // sprite slots alternate between the tables. With 8x8 sprites, A12 only
-    // stays low for long enough if the background and sprite tables differ.
+    // The most clocks a line can have from its sprite fetches on. With 8x16
+    // sprites, that's when the 8 sprite slots alternate between the tables.
+    // With 8x8 sprites, A12 only stays low for long enough if the background
+    // and sprite tables differ.
+    const tall = this.f_spriteSize === 1;
     let perLine = 4;
-    if (this.f_spriteSize === 0) {
+    if (!tall) {
       perLine = this.f_bgPatternTable !== this.f_spPatternTable ? 1 : 0;
     }
-    // The current line can have one more, if A12 was already low before it
-    // (after VBlank, or when rendering has just been enabled). If that's not
-    // enough, skip the lines that can't have the n-th clock.
-    if (n > perLine + 1) {
-      if (perLine === 0) return this._dotsUntil(240, 0);
-      line += 1 + Math.floor((n - perLine - 2) / perLine);
-      dot = 0;
+
+    // On the current line we know what will be fetched, so the clocks can be
+    // worked out exactly. The exception is 8x16 sprites before dot 257: which
+    // ones are on the line, and so their tables, isn't settled until then.
+    const spritesUnknown = tall && this.dot < 257;
+    const end = spritesUnknown ? 257 : 341;
+    n = this._predictA12(line, end, n);
+    if (n <= 0) return this.a12FoundAt - this.dotsRun;
+    if (spritesUnknown) {
+      // The rest of the line has up to perLine clocks, the first of them no
+      // earlier than the first sprite's pattern fetch.
+      if (n <= perLine) {
+        return this._dotsUntil(line, 257 + A12_PATTERN_DOT - 1);
+      }
+      n -= perLine;
     }
-    let rise = this._nextA12Rise(dot);
-    if (rise === 341) {
-      line++;
-      rise = this._nextA12Rise(0);
-    }
-    if (line >= 240 || rise === 341) return this._dotsUntil(240, 0);
-    return this._dotsUntil(line === -1 ? 261 : line, rise);
+
+    // Skip the lines that can't have the n-th clock.
+    if (perLine === 0) return this._dotsUntil(240, 0);
+    if (line === 261) line = -1; // the line before line 0
+    line += 1 + Math.floor((n - 1) / perLine);
+    if (line >= 240) return this._dotsUntil(240, 0);
+    // The first dot on which that line could have a clock. That's during the
+    // sprite fetches or the background fetches after them: A12 isn't low for
+    // long enough before the first background tiles.
+    const sprites = tall || this.f_spPatternTable === 1;
+    return this._dotsUntil(line, (sprites ? 257 : 321) + A12_PATTERN_DOT - 1);
   }
 
-  // The first dot of a rendered line, from `dot` on, where A12 may be high
-  // (see _trackA12()), or 341 if there's none. Ignores the filter, and which
-  // tables 8x16 sprites use.
-  _nextA12Rise(dot) {
-    const bg = this.f_bgPatternTable === 1;
-    const sprites = this.f_spriteSize === 1 || this.f_spPatternTable === 1;
-    if (dot === 0) {
-      if (bg) return 0;
-      dot = 1;
+  // Look for the n-th clock from now in the dots of the current line before
+  // `end`, by following A12 through them without clocking the counter.
+  // Returns how many clocks are left to find after that. If it's 0 or less,
+  // the n-th was found, at a12FoundAt (in dotsRun units).
+  _predictA12(line, end, n) {
+    const high = this.a12High;
+    const lowSince = this.a12LowSince;
+    const start = this.dotsRun;
+    this.a12Predicting = true;
+    this.a12Seeking = n;
+    this._trackA12(line, this.dot, end, start, true);
+    if (end === 341 && line !== 239) {
+      // Include dot 0 of the next line. With the background at $1000 A12 rises
+      // there, normally too soon after the last tile to count, but not if
+      // rendering was enabled so late in this line that no tile was fetched.
+      const next = line === 261 ? 0 : line + 1;
+      this._trackA12(next, 0, 1, start + 341 - this.dot, true);
     }
-    if (dot <= 256 && !bg) dot = 257;
-    if (dot >= 257 && dot <= 320 && !sprites) dot = 321;
-    if (dot > 336 || (dot >= 321 && !bg)) return 341;
-    // The pattern fetch of the tile that `dot` is in, or `dot` itself if
-    // that has already started.
-    return Math.max(dot, dot - ((dot - 1) & 7) + A12_PATTERN_DOT - 1);
+    this.a12Predicting = false;
+    this.a12High = high;
+    this.a12LowSince = lowSince;
+    return this.a12Seeking;
   }
 
   // ==========================================================================
