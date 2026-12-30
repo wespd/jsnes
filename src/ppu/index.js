@@ -59,6 +59,19 @@ import PaletteTable from "./palette-table.js";
 // depends on the CPU/PPU clock alignment.
 const MASK_DELAY = 2;
 
+// How many dots A12 must have been low for a rise to clock the MMC3's IRQ
+// counter (see "PPU A12" below). The MMC3 ignores a rise unless A12 stayed low
+// for three falling edges of M2, the CPU clock: that's 3 CPU cycles, or 9 dots.
+// See https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+const A12_MIN_LOW = 9;
+
+// The dot of each 8-dot tile fetch (1-8) from which A12 shows the tile's
+// pattern table. This is calibrated, not taken from the hardware: a real PPU
+// puts the pattern address on its bus on the 5th dot, but with JSNES's CPU/PPU
+// timing the clocks only land where the test ROM mmc3_test_2/4-scanline_timing
+// expects them (dots 263 and 327) with the 7th. The 5th, 6th and 8th all fail.
+const A12_PATTERN_DOT = 7;
+
 class PPU {
   // Status flags (bit numbers in $2002):
   STATUS_VRAMWRITE = 4;
@@ -174,6 +187,16 @@ class PPU {
     // Set when $2002 is read on the dot just before VBlank would be set,
     // which prevents the flag being set (and the NMI) for that frame.
     this.nmiSuppressed = false;
+    // The level of bit 12 of the PPU's address bus, and when it last went
+    // low (in dotsRun units). Only kept up to date for mappers that set
+    // watchesA12. See "PPU A12" below.
+    this.a12High = false;
+    this.a12LowSince = 0;
+    // Used by _predictA12(), which looks for a future clock: whether it's
+    // running, how many more clocks it has to find, and when the last came.
+    this.a12Predicting = false;
+    this.a12Seeking = 0;
+    this.a12FoundAt = 0;
     // Set when VBlank starts; tells the frame loop the frame is complete.
     this.frameEnded = false;
 
@@ -585,6 +608,7 @@ class PPU {
     } else {
       this.vramTmpAddress = (this.vramTmpAddress & 0x7f00) | value;
       this.vramAddress = this.vramTmpAddress;
+      this._updateA12FromV();
       if (this.vramAddress < 0x2000) {
         this.nes.mmap.latchAccess(this.vramAddress);
       }
@@ -647,7 +671,268 @@ class PPU {
     } else {
       this.vramAddress =
         (this.vramAddress + (this.f_addrInc === 1 ? 32 : 1)) & 0x7fff;
+      this._updateA12FromV();
     }
+  }
+
+  // ==========================================================================
+  // PPU A12
+  // ==========================================================================
+  //
+  // "A12" is bit 12 of the address the PPU puts on its memory bus. It's 0 for
+  // the pattern table at $0000 and 1 for the one at $1000 (and 0 again for
+  // nametables at $2000-$2FFF). The cartridge can see the bus, and the MMC3
+  // clocks its IRQ counter when A12 goes from 0 to 1: normally that's once per
+  // scanline, when the PPU switches between fetching background and sprite
+  // tiles from different tables.
+  //
+  // While fetching tiles from $1000, A12 also drops for a few dots between
+  // them, when the PPU reads the nametable. The MMC3 filters those out by
+  // ignoring a rise unless A12 was low for a while first (A12_MIN_LOW).
+  //
+  // The level of A12 is:
+  //   - While not rendering (rendering disabled, or lines 240-260): bit 12 of
+  //     v, which the PPU leaves on its bus. So the CPU can clock the counter
+  //     through $2006 and $2007.
+  //   - While rendering, it follows the fetches (see _trackA12()):
+  //       dot 0             the background table (low on the pre-render line)
+  //       dots 1-256        background tiles
+  //       dots 257-320      sprite tiles
+  //       dots 321-336      background tiles (the first two of the next line)
+  //       dots 337-340      low (nametable fetches)
+  //     Each tile takes 8 dots: low while the nametable and attribute bytes
+  //     are read, then the tile's pattern table (from A12_PATTERN_DOT).
+  //
+  // None of this runs for mappers that don't set watchesA12.
+  //
+  // See https://www.nesdev.org/wiki/MMC3#IRQ_Specifics and
+  // https://www.nesdev.org/wiki/PPU_rendering
+
+  // A12 is `level` (0 or 1) from `time` (in dotsRun units) on.
+  _setA12(level, time) {
+    if (level !== 0) {
+      if (this.a12High) return;
+      this.a12High = true;
+      if (time - this.a12LowSince >= A12_MIN_LOW) {
+        if (this.a12Predicting) {
+          // This clock is still to come, so don't clock the counter yet.
+          if (--this.a12Seeking === 0) this.a12FoundAt = time;
+          return;
+        }
+        this.nes.mmap.clockIrqCounter();
+        // The counter has changed, so predict the next IRQ again.
+        this.nextEventDot = 0;
+      }
+    } else if (this.a12High) {
+      this.a12High = false;
+      this.a12LowSince = time;
+    }
+  }
+
+  // The CPU has changed v. If the PPU isn't rendering, v is what's on the
+  // address bus; otherwise the fetches control the bus and v doesn't show.
+  _updateA12FromV() {
+    if (this.nes.mmap.watchesA12 && !this._isRenderingLine()) {
+      this._setA12((this.vramAddress >> 12) & 1, this.dotsRun);
+    }
+  }
+
+  // Follow A12 through dots [from, to) of `line`, which catchUp() has just
+  // run. `start` is what dotsRun was at dot `from`, and `renderingOn` whether
+  // rendering was enabled.
+  _trackA12(line, from, to, start, renderingOn) {
+    if (!renderingOn || (line >= 240 && line !== 261)) {
+      this._setA12((this.vramAddress >> 12) & 1, start);
+      return;
+    }
+    if (from === 0 && to === 341 && line < 240) {
+      this._trackA12Line(start);
+      return;
+    }
+    const offset = start - from; // dot + offset is in dotsRun units
+    const bgTable = this.f_bgPatternTable;
+    if (from === 0) {
+      // On visible lines the bus already shows a background pattern address
+      // on the idle dot. (If it were low, dots 337-340 and 0-6 would add up
+      // to a low period long enough to clock the counter a second time on
+      // every line with the background at $1000.)
+      //
+      // The pre-render line is a simplification. With the background at
+      // $1000, and A12 low during VBlank, its first background tile clocks
+      // the counter at dot 7, in addition to the normal clock at dot 327. So
+      // these frames have 242 clocks, not 241. nesdev says that real
+      // hardware does this only "every other vertical redraw".
+      // mmc3_test_2/4-scanline_timing fails if we never do it, but passes
+      // whether it's on every frame or on every other one, and doesn't say
+      // which frames those would be. So we do it on every frame. In games
+      // that use this layout, a screen split may come one line early on
+      // alternate frames.
+      this._setA12(line === 261 ? 0 : bgTable, start);
+    }
+    if (from < 257) {
+      this._trackA12Tiles(from, to, 1, 257, offset, bgTable);
+    }
+    if (from < 321 && to > 257) {
+      if (this.f_spriteSize === 0) {
+        this._trackA12Tiles(from, to, 257, 321, offset, this.f_spPatternTable);
+      } else {
+        // 8x16 sprites: bit 0 of each sprite's tile number selects its
+        // table. Unused slots are fetched too; their tile number is $FF, so
+        // they use $1000.
+        // Neighbouring slots with the same table make one run.
+        const oam = this.secondaryOAM;
+        let slot = 0;
+        while (slot < 8) {
+          const first = 257 + slot * 8;
+          const table = oam[slot * 4 + 1] & 1;
+          do {
+            slot++;
+          } while (slot < 8 && (oam[slot * 4 + 1] & 1) === table);
+          this._trackA12Tiles(from, to, first, 257 + slot * 8, offset, table);
+        }
+      }
+    }
+    if (to > 321) {
+      this._trackA12Tiles(from, to, 321, 337, offset, bgTable);
+    }
+    if (to > 337) {
+      this._setA12(0, offset + Math.max(from, 337));
+    }
+  }
+
+  // The same as _trackA12() for a whole visible line, which is by far the most
+  // common case, so it's worth a shortcut. Only the changes that matter to the
+  // filter are followed, not the short gaps between tiles of the same table.
+  _trackA12Line(start) {
+    const rise = A12_PATTERN_DOT - 1; // from the first dot of a tile
+    const bgTable = this.f_bgPatternTable;
+    this._setA12(bgTable, start);
+    this._setA12(0, start + 257);
+    if (this.f_spriteSize === 0) {
+      if (this.f_spPatternTable === 1) this._setA12(1, start + 257 + rise);
+    } else {
+      const oam = this.secondaryOAM;
+      let last = 0;
+      for (let slot = 0; slot < 8; slot++) {
+        const table = oam[slot * 4 + 1] & 1;
+        if (table === last) continue;
+        last = table;
+        const dot = 257 + slot * 8;
+        this._setA12(table, start + (table === 1 ? dot + rise : dot));
+      }
+    }
+    this._setA12(0, start + 321);
+    if (bgTable === 1) this._setA12(1, start + 321 + rise);
+    this._setA12(0, start + 337);
+  }
+
+  // The part of _trackA12() for dots [first, end), a run of 8-dot tile
+  // fetches that all use pattern table `table`. Does nothing for dots outside
+  // [from, to).
+  _trackA12Tiles(from, to, first, end, offset, table) {
+    if (from < first) from = first;
+    if (to > end) to = end;
+    if (from >= to) return;
+    if (table === 0) {
+      this._setA12(0, offset + from);
+      return;
+    }
+    // Only the first rise can clock the counter: between the tiles of a run
+    // A12 is low for less than A12_MIN_LOW. So we only need that rise, and
+    // the level at the end of the run.
+    const tile = from - ((from - 1) & 7); // first dot of the first tile
+    const rise = tile + A12_PATTERN_DOT - 1;
+    if (from < rise) {
+      this._setA12(0, offset + from);
+    }
+    if (rise < to) {
+      this._setA12(1, offset + Math.max(from, rise));
+    }
+    const lastDot = to - 1;
+    const lastTile = lastDot - ((lastDot - 1) & 7);
+    if (lastTile > tile && lastDot < lastTile + A12_PATTERN_DOT - 1) {
+      this._setA12(0, offset + lastTile);
+    }
+  }
+
+  // The number of dots until the n-th clock from now of a counter that
+  // follows A12, for _scheduleNextEvent(). (Rendering is enabled.)
+  //
+  // This gives the *earliest* dot on which that clock could come, not always
+  // the exact one. Too early is harmless: the PPU runs in step with the CPU
+  // for one cycle and then predicts again (though doing that a lot is slow).
+  // Too late would delay the IRQ.
+  _dotsUntilA12Clock(n) {
+    let line = this.line;
+    if (line >= 240 && line !== 261) {
+      // On dot 0 of line 240 the bus goes back to showing v, so A12 may rise.
+      // If we're at that dot, it hasn't run yet: its clock is still to come.
+      if (line === 240 && this.dot === 0) return 0;
+      // After it nothing changes until the pre-render line, unless the CPU
+      // changes v, and then _setA12() has the prediction redone.
+      return this._dotsUntil(261, 0);
+    }
+
+    // The most clocks a line can have from its sprite fetches on. With 8x16
+    // sprites, that's when the 8 sprite slots alternate between the tables.
+    // With 8x8 sprites, A12 only stays low for long enough if the background
+    // and sprite tables differ.
+    const tall = this.f_spriteSize === 1;
+    let perLine = 4;
+    if (!tall) {
+      perLine = this.f_bgPatternTable !== this.f_spPatternTable ? 1 : 0;
+    }
+
+    // On the current line we know what will be fetched, so the clocks can be
+    // worked out exactly. The exception is 8x16 sprites before dot 257: which
+    // ones are on the line, and so their tables, isn't settled until then.
+    const spritesUnknown = tall && this.dot < 257;
+    const end = spritesUnknown ? 257 : 341;
+    n = this._predictA12(line, end, n);
+    if (n <= 0) return this.a12FoundAt - this.dotsRun;
+    if (spritesUnknown) {
+      // The rest of the line has up to perLine clocks, the first of them no
+      // earlier than the first sprite's pattern fetch.
+      if (n <= perLine) {
+        return this._dotsUntil(line, 257 + A12_PATTERN_DOT - 1);
+      }
+      n -= perLine;
+    }
+
+    // Skip the lines that can't have the n-th clock.
+    if (perLine === 0) return this._dotsUntil(240, 0);
+    if (line === 261) line = -1; // the line before line 0
+    line += 1 + Math.floor((n - 1) / perLine);
+    if (line >= 240) return this._dotsUntil(240, 0);
+    // The first dot on which that line could have a clock. That's during the
+    // sprite fetches or the background fetches after them: A12 isn't low for
+    // long enough before the first background tiles.
+    const sprites = tall || this.f_spPatternTable === 1;
+    return this._dotsUntil(line, (sprites ? 257 : 321) + A12_PATTERN_DOT - 1);
+  }
+
+  // Look for the n-th clock from now in the dots of the current line before
+  // `end`, by following A12 through them without clocking the counter.
+  // Returns how many clocks are left to find after that. If it's 0 or less,
+  // the n-th was found, at a12FoundAt (in dotsRun units).
+  _predictA12(line, end, n) {
+    const high = this.a12High;
+    const lowSince = this.a12LowSince;
+    const start = this.dotsRun;
+    this.a12Predicting = true;
+    this.a12Seeking = n;
+    this._trackA12(line, this.dot, end, start, true);
+    if (end === 341 && line !== 239) {
+      // Include dot 0 of the next line. With the background at $1000 A12 rises
+      // there, normally too soon after the last tile to count, but not if
+      // rendering was enabled so late in this line that no tile was fetched.
+      const next = line === 261 ? 0 : line + 1;
+      this._trackA12(next, 0, 1, start + 341 - this.dot, true);
+    }
+    this.a12Predicting = false;
+    this.a12High = high;
+    this.a12LowSince = lowSince;
+    return this.a12Seeking;
   }
 
   // ==========================================================================
@@ -699,16 +984,23 @@ class PPU {
   //     catchUp() to run all the dots owed so far.
   //   - The PPU works out when its next "event" is: something the CPU
   //     would notice without accessing a register (the NMI line changing
-  //     at the start/end of VBlank, the mapper's scanline counter being
-  //     clocked, the end of the frame). On the CPU cycle containing that
-  //     dot, runCycleExact() runs the PPU in step with the CPU.
+  //     at the start/end of VBlank, a clock of the mapper's IRQ counter that
+  //     might raise an IRQ, the end of the frame). On the CPU cycle
+  //     containing that dot, runCycleExact() runs the PPU in step with the
+  //     CPU.
   // See https://www.nesdev.org/wiki/Catch-up
 
   // Run all the dots owed by the CPU.
   catchUp() {
     const target = this.dotTarget;
+    const mmap = this.nes.mmap;
+    const watchesA12 = mmap !== null && mmap.watchesA12;
     while (this.dotsRun < target) {
+      // Each pass runs some dots of one line, starting from here.
       const dot = this.dot;
+      const startLine = this.line;
+      const startDotsRun = this.dotsRun;
+      const startRenderingOn = this.renderingOn;
       if (
         dot === 0 &&
         this.line < 240 &&
@@ -817,6 +1109,15 @@ class PPU {
       } else {
         this._tick();
         this.dotsRun++;
+      }
+      if (watchesA12) {
+        this._trackA12(
+          startLine,
+          dot,
+          dot + this.dotsRun - startDotsRun,
+          startDotsRun,
+          startRenderingOn,
+        );
       }
     }
   }
@@ -1062,10 +1363,18 @@ class PPU {
     if (e < d) d = e;
     const mmap = this.nes.mmap;
     const clocks = this.renderingOn && mmap ? mmap.irqClocksUntilIrq() : 0;
-    if (clocks < Infinity && clocks > 0) {
-      // The mapper's scanline counter is clocked once per rendered line,
-      // and on the clock-th one it might raise an IRQ. (Most mappers don't
-      // have a counter, and then there's nothing to see.)
+    if (clocks < Infinity && clocks > 0 && mmap.watchesA12) {
+      // The mapper's counter is clocked by A12 (MMC3), and on the clocks-th
+      // clock it might raise an IRQ. (With rendering disabled, only the CPU
+      // can change A12. Disabling it can also raise A12, as the bus goes back
+      // to showing v, but MASK_DELAY is short enough for that to happen in
+      // the cycle of the $2001 write, which always runs in step.)
+      e = this._dotsUntilA12Clock(clocks);
+      if (e < d) d = e;
+    } else if (clocks < Infinity && clocks > 0) {
+      // The mapper's scanline counter is clocked once per rendered line
+      // (MMC5), and on the clocks-th one it might raise an IRQ. (Most mappers
+      // don't have a counter, and then there's nothing to see.)
       const irqDot = mmap.irqClockDot;
       const line = this.line;
       let next;
@@ -1206,9 +1515,9 @@ class PPU {
     if (dot === 0) return; // idle dot
 
     if (dot > 320 && dot === this.nes.mmap.irqClockDot) {
-      // Clock the mapper's scanline counter once per rendered line (MMC3
-      // and friends count PPU A12 rising edges during the sprite fetches,
-      // around dot 260; see Mapper0.irqClockDot).
+      // Clock the mapper's scanline counter once per rendered line, for
+      // mappers that do it at a fixed dot (MMC5; see Mapper0.irqClockDot).
+      // The MMC3's counter follows A12 instead: see _trackA12().
       this.nes.mmap.clockIrqCounter();
     }
 
@@ -2553,6 +2862,13 @@ class PPU {
     this.catchUp();
     this._materializeSprites();
     let state = toJSON(this);
+    // How long A12 has been low decides whether its next rise clocks the
+    // MMC3's IRQ counter. It's saved as a length because dotsRun, which
+    // a12LowSince is relative to, restarts at 0 when a state is loaded.
+    // These aren't in JSON_PROPERTIES because states saved by older versions
+    // don't have them, and fromJSON() would set them to undefined.
+    state.a12High = this.a12High;
+    state.a12LowDots = this.dotsRun - this.a12LowSince;
     state.vramMirrorTable = this.vramMirrorTable;
     return state;
   }
@@ -2565,6 +2881,13 @@ class PPU {
     this.dotTarget = 0;
     this.dotsRun = 0;
     this.nextEventDot = 0;
+    // For older states without the A12 fields: outside rendering the level is
+    // exactly bit 12 of v; otherwise assume it's low. Assume that it has been
+    // low for long enough for the next rise to count.
+    this.a12High =
+      state.a12High ??
+      (!this._isRenderingLine() && (this.vramAddress & 0x1000) !== 0);
+    this.a12LowSince = -(state.a12LowDots ?? A12_MIN_LOW);
     this.oamDirty = true;
     const cpu = this.nes.cpu;
     cpu.ppuCycles = cpu.cycles;
