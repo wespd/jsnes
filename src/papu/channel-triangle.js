@@ -105,6 +105,15 @@ class ChannelTriangle {
     this.triangleCounter &= 0x1f;
   }
 
+  // Go back to the start of the waveform. The reset button does this (see
+  // PAPU.resetButton()); nothing a game can write to does.
+  resetPhase() {
+    this.triangleCounter = 0;
+    // The first step of the waveform is its highest level, 15. (The output
+    // value is scaled by 16, see PAPU._clockChannels().)
+    this.sampleValue = 0xf << 4;
+  }
+
   setEnabled(value) {
     this.isEnabled = value;
     if (!value) {

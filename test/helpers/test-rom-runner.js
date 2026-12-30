@@ -85,7 +85,7 @@ export function runStatusRom(path, maxFrames = 3000, onFrame = null) {
     }
     prevStatus = status;
     if (frame === resetAt) {
-      nes.reset();
+      nes.resetButton();
     }
     if (status < 0x80) {
       return { status, text: statusText(nes) };

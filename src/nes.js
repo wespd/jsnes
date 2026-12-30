@@ -52,9 +52,9 @@ class NES {
   // loadROM() again with the same ROM data. It's also how to recover after
   // the emulator has crashed (see `crashed`).
   //
-  // This is *not* the console's reset button, which only resets the CPU and
-  // a few registers and leaves RAM, the PPU and the cartridge's state alone.
-  // See https://www.nesdev.org/wiki/CPU_power_up_state
+  // This is *not* the console's reset button, which restarts the program but
+  // leaves RAM, video memory and the cartridge's state alone. For that, see
+  // resetButton().
   //
   // Cartridge RAM at $6000-$7FFF (including battery-backed save RAM) is
   // cleared too, as it is by loadROM(). Hosts that persist save RAM do so
@@ -83,6 +83,41 @@ class NES {
     this.lastFpsTime = null;
     this.fpsFrameCount = 0;
 
+    this.crashed = false;
+  }
+
+  // Presses and releases the console's reset button. Unlike reset(), which
+  // is a power cycle, this restarts the program without switching the
+  // console off, so everything held in memory survives: RAM, cartridge RAM,
+  // video memory and the mapper's selected banks. Games can tell the two
+  // apart, and some use that, e.g. to keep a high score table.
+  //
+  // The reset line is wired to the CPU chip (which contains the APU) and, on
+  // the front-loading NES that we emulate, to the PPU. On the Famicom and
+  // the top-loading NES, the PPU isn't connected to it. Each component's
+  // resetButton() describes what the reset does to it.
+  // See https://www.nesdev.org/wiki/CPU_power_up_state and
+  // https://www.nesdev.org/wiki/PPU_power_up_state
+  //
+  // Call this between calls to frame(), not from inside the onFrame
+  // callback. The CPU goes through its reset sequence at the start of the
+  // next frame().
+  resetButton() {
+    if (this.mmap === null) return;
+
+    // The PPU runs lazily behind the CPU (see PPU.catchUp()): let it finish
+    // everything that happened before the button was pressed.
+    this.cpu.flushPpuCycles();
+    this.ppu.catchUp();
+
+    // The CPU goes last, because it discards any interrupt and DMA requests
+    // from the other two.
+    this.papu.resetButton();
+    this.ppu.resetButton();
+    this.cpu.resetButton();
+
+    // A crash is usually an opcode that hangs the CPU, and reset gets a real
+    // CPU out of that state too.
     this.crashed = false;
   }
 

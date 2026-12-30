@@ -146,6 +146,7 @@ var nes = new jsnes.NES(options);
 | `nes.buttonDown(player, button)` | Press a button. `player` is `1` or `2`. |
 | `nes.buttonUp(player, button)` | Release a button. |
 | `nes.reset()` | Power-cycle the console with the current ROM, as if it had been loaded again with `loadROM()` (cartridge RAM is cleared). Also recovers the emulator after a crash. |
+| `nes.resetButton()` | Press the console's reset button. Unlike `reset()`, which is a power cycle, this restarts the game but keeps RAM, cartridge RAM, video memory and the mapper's state, as on a front-loading NES. Also recovers the emulator after a crash. Does nothing if no ROM is loaded. Call it between calls to `frame()`. |
 | `nes.reloadROM()` | Reload the current ROM from scratch. |
 | `nes.getFPS()` | Get the current frames-per-second count. |
 | `nes.setFramerate(rate)` | Change the target frame rate. |
